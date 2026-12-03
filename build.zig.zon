@@ -1,0 +1,7 @@
+.{
+    .name = .vm4,
+    .version = "0.0.0",
+    .fingerprint = 0x5eda2caf174a5335,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "runtime" },
+}
