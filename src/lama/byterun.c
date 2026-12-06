@@ -133,7 +133,7 @@ LamaDisasmStatus lama_disassemble_instruction(
     case 4:
       PRINT("STA");
       info->action = LAMA_STACK_STORE_ELEMENT;
-      info->pops = 2;
+      info->pops = 3;
       info->pushes = 1;
       break;
 
@@ -265,6 +265,8 @@ LamaDisasmStatus lama_disassemble_instruction(
         if (scope > 3)
           return LAMA_DISASM_INVALID_CAPTURE_SCOPE;
         NONNEG(a);
+        uint32_t required = (uint32_t)a + 1;
+        if (info->capture_bounds[scope] < required) info->capture_bounds[scope] = required;
         PRINT(" %s %" PRId32, scopes[scope], a);
       }
       break;

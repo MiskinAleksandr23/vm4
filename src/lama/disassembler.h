@@ -52,6 +52,7 @@ typedef struct {
     size_t locals_offset;
     uint32_t captures;
     size_t captures_offset;
+    uint32_t capture_bounds[4];
 } LamaInstructionInfo;
 
 typedef enum {

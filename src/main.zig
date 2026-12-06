@@ -33,6 +33,9 @@ export var gc_anchor: usize linksection("custom_data") = 1;
 
 const stack_size = 1 << 15;
 const operand_capacity = stack_size * 8;
+const max_file_bytes = 64 * 1024 * 1024;
+var file_buffer: [max_file_bytes]u8 = @splat(0);
+var depth_buffer: [max_file_bytes]u32 = @splat(0);
 var vm: Vm = undefined;
 const Value = usize;
 
@@ -739,25 +742,23 @@ pub fn main(init: std.process.Init) !void {
     };
     const file = try std.Io.Dir.cwd().openFile(init.io, path, .{});
     defer file.close(init.io);
-    const stat = try file.stat(init.io);
-    if (stat.size > std.math.maxInt(u32)) return error.BytecodeFileTooLarge;
-    const bytes = try init.gpa.alloc(u8, @intCast(stat.size));
-    defer init.gpa.free(bytes);
     var reader = file.readerStreaming(init.io, &.{});
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        const end = @min(offset + 16 * 1024 * 1024, bytes.len);
-        try reader.interface.readSliceAll(bytes[offset..end]);
-        offset = end;
+    const size = reader.interface.readSliceShort(&file_buffer) catch return reader.err.?;
+    if (size == file_buffer.len) {
+        var extra: [1]u8 = undefined;
+        const remaining = reader.interface.readSliceShort(&extra) catch return reader.err.?;
+        if (remaining != 0) return error.BytecodeFileTooLarge;
     }
+    const bytes = file_buffer[0..size];
 
+    var operand_storage: [operand_capacity]Value align(16) = undefined;
     const verify_start = std.Io.Clock.awake.now(init.io);
     const program = try bytecode.parse(bytes);
-    try verifier.verify(init.gpa, program);
+    try verifier.verify(program, depth_buffer[0..program.code.len], &operand_storage);
     const verify_end = std.Io.Clock.awake.now(init.io);
     var execute_ns: i96 = 0;
     if (!verify_only) {
-        try execute(program);
+        try execute(program, &operand_storage);
         execute_ns = verify_end.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
     }
     if (timings) {
@@ -768,20 +769,19 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn execute(program: bytecode.Bytecode) !void {
+fn execute(program: bytecode.Bytecode, storage: []Value) !void {
     if (program.globals_count >= operand_capacity) return error.StackOverflow;
     const anchor: *volatile usize = &gc_anchor;
     _ = anchor.*;
     __init();
     defer __shutdown();
-    var operand_storage: [operand_capacity]Value align(16) = undefined;
     vm = Vm{
         .code = program.code,
         .strings = program.strings,
         .ip = program.entry_point,
         .globals = &.{},
         .current_line = null,
-        .stack = .init(&operand_storage),
+        .stack = .init(storage),
         .call_stack = .init(),
         .frame = .{
             .args = &.{},

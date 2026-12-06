@@ -4,23 +4,28 @@ const c = @import("lama_disassembler");
 
 const unset = std.math.maxInt(u32);
 const max_depth = std.math.maxInt(u16);
-const Kind = enum { value, reference, unknown };
-const StackKey = struct { parent: u32, kind: Kind };
-const StackNode = struct { parent: u32, depth: u32, kind: Kind };
-const Instruction = struct {
-    function: u32,
-    stack: u32 = unset,
-    reference_store: bool = false,
-};
-const Function = struct {
-    offset: u32,
+const instruction: u32 = 1 << 31;
+const finished_code = instruction + max_depth + 1;
+const function_entry = finished_code + 1;
+const no_offset = std.math.maxInt(i32);
+
+const Function = extern struct {
     locals_offset: u32,
     arity: u32,
     locals: u32,
     captures: u32,
     callable: bool,
+    closure: bool,
+    empty_return: bool = false,
+    invalid_return: bool = false,
     max_stack: u32 = 0,
+    required_captures: u32 = 0,
+    next: u32 = no_offset,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(Function) == 8 * @sizeOf(u32));
+}
 
 fn check(status: c.LamaDisasmStatus) !void {
     return switch (status) {
@@ -39,30 +44,12 @@ fn check(status: c.LamaDisasmStatus) !void {
 }
 
 const Verifier = struct {
-    alloc: std.mem.Allocator,
     program: Bytecode,
     decoder: c.LamaBytecode,
-    covered: std.bit_set.Dynamic,
-    functions: std.ArrayList(Function) = .empty,
-    function_ids: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    instructions: std.AutoHashMapUnmanaged(u32, Instruction) = .empty,
-    pending: std.ArrayList(u32) = .empty,
-    nodes: std.ArrayList(StackNode) = .empty,
-    node_ids: std.AutoHashMapUnmanaged(StackKey, u32) = .empty,
-    join_buffer: std.ArrayList(Kind) = .empty,
-    has_references: bool = false,
+    marks: []u32,
+    pending: std.ArrayList(u32),
+    last_function: u32 = no_offset,
     at: usize = 0,
-
-    fn deinit(self: *Verifier) void {
-        self.covered.deinit(self.alloc);
-        self.functions.deinit(self.alloc);
-        self.function_ids.deinit(self.alloc);
-        self.instructions.deinit(self.alloc);
-        self.pending.deinit(self.alloc);
-        self.nodes.deinit(self.alloc);
-        self.node_ids.deinit(self.alloc);
-        self.join_buffer.deinit(self.alloc);
-    }
 
     fn decode(self: *Verifier, offset: usize) !c.LamaInstructionInfo {
         self.at = offset;
@@ -71,31 +58,44 @@ const Verifier = struct {
         return info;
     }
 
-    fn addFunction(self: *Verifier, offset: u32, captures: ?u32, callable: bool) !u32 {
-        const info = try self.decode(offset);
-        if (info.flow != c.LAMA_FLOW_BEGIN and info.flow != c.LAMA_FLOW_CBEGIN) return error.TargetNotFunction;
-        if (info.locals > max_depth) return error.TooManyLocals;
-        if (info.flow == c.LAMA_FLOW_BEGIN and (captures orelse 0) != 0) return error.InvalidCaptureCount;
-        if (info.flow == c.LAMA_FLOW_CBEGIN and captures == null) return error.MissingClosureEnvironment;
+    fn functionAt(self: *Verifier, offset: u32) *Function {
+        return @ptrCast(self.marks[offset + 1 ..][0..8]);
+    }
+
+    fn claimOperands(self: *Verifier, offset: u32, size: usize) !void {
+        const operands = self.marks[offset..][1..size];
+        for (operands) |mark| if (mark != unset) return error.OverlappingInstructions;
+        @memset(operands, 0);
+    }
+
+    fn addFunction(self: *Verifier, offset: u32, captures: ?u32, callable: bool) !*Function {
         const count = captures orelse 0;
-        const entry = try self.function_ids.getOrPut(self.alloc, offset);
-        if (entry.found_existing) {
-            const function = &self.functions.items[entry.value_ptr.*];
-            function.captures = @min(function.captures, count);
-            function.callable = function.callable or callable;
-            return entry.value_ptr.*;
+        if (self.marks[offset] != function_entry) {
+            if (self.marks[offset] < instruction) return error.TargetInsideInstruction;
+            if (self.marks[offset] != unset) return error.TargetNotFunction;
+            const info = try self.decode(offset);
+            if (info.flow != c.LAMA_FLOW_BEGIN and info.flow != c.LAMA_FLOW_CBEGIN) return error.TargetNotFunction;
+            if (info.locals > max_depth) return error.TooManyLocals;
+            try self.claimOperands(offset, info.size);
+            self.marks[offset] = function_entry;
+            self.functionAt(offset).* = .{
+                .locals_offset = @intCast(info.locals_offset),
+                .arity = info.arity,
+                .locals = info.locals,
+                .captures = count,
+                .callable = callable,
+                .closure = info.flow == c.LAMA_FLOW_CBEGIN,
+            };
+            if (self.last_function != no_offset) self.functionAt(self.last_function).next = offset;
+            self.last_function = offset;
         }
-        const index: u32 = @intCast(self.functions.items.len);
-        try self.functions.append(self.alloc, .{
-            .offset = offset,
-            .locals_offset = @intCast(info.locals_offset),
-            .arity = info.arity,
-            .locals = info.locals,
-            .captures = count,
-            .callable = callable,
-        });
-        entry.value_ptr.* = index;
-        return index;
+        const function = self.functionAt(offset);
+        if (!function.closure and count != 0) return error.InvalidCaptureCount;
+        if (function.closure and captures == null) return error.MissingClosureEnvironment;
+        function.captures = @min(function.captures, count);
+        function.callable = function.callable or callable;
+        if (function.required_captures > function.captures) return error.VariableIndexOutOfBounds;
+        return function;
     }
 
     fn discover(self: *Verifier) !void {
@@ -106,53 +106,9 @@ const Verifier = struct {
             const offset: u32 = @intCast(std.mem.readInt(i32, symbol[4..8], .little));
             _ = try self.addFunction(offset, null, offset != self.program.entry_point);
         }
-        var function_index: u32 = 0;
-        while (function_index < self.functions.items.len) : (function_index += 1) {
-            const root = self.functions.items[function_index].offset;
-            try self.pending.append(self.alloc, root);
-            while (self.pending.pop()) |start| {
-                var offset: usize = start;
-                while (true) {
-                    self.at = offset;
-                    if (offset >= self.program.code.len) return error.TruncatedInstruction;
-                    if (self.instructions.get(@intCast(offset))) |existing| {
-                        if (existing.function != function_index) return error.CrossFunctionJump;
-                        break;
-                    }
-                    if (self.covered.isSet(offset)) return error.TargetInsideInstruction;
-                    const info = try self.decode(offset);
-                    const is_begin = info.flow == c.LAMA_FLOW_BEGIN or info.flow == c.LAMA_FLOW_CBEGIN;
-                    if (is_begin and offset != root) return error.FallthroughIntoFunction;
-                    for (offset..offset + info.size) |byte| {
-                        if (self.covered.isSet(byte)) return error.OverlappingInstructions;
-                        self.covered.set(byte);
-                    }
-                    try self.instructions.put(self.alloc, @intCast(offset), .{ .function = function_index });
-                    if (info.action == c.LAMA_STACK_REFERENCE) self.has_references = true;
-                    switch (info.flow) {
-                        c.LAMA_FLOW_CALL => {
-                            const target = try self.addFunction(@intCast(info.target), null, true);
-                            if (self.functions.items[target].arity != info.arity) return error.ArgumentCountMismatch;
-                        },
-                        c.LAMA_FLOW_CLOSURE => {
-                            _ = try self.addFunction(@intCast(info.target), info.captures, true);
-                        },
-                        c.LAMA_FLOW_JUMP, c.LAMA_FLOW_BRANCH => {
-                            if (info.target == root) return error.JumpIntoFunctionEntry;
-                            try self.pending.append(self.alloc, @intCast(info.target));
-                        },
-                        else => {},
-                    }
-                    if (info.flow == c.LAMA_FLOW_JUMP or
-                        info.flow == c.LAMA_FLOW_RETURN or
-                        info.flow == c.LAMA_FLOW_STOP) break;
-                    offset += info.size;
-                }
-            }
-        }
     }
 
-    fn checkVariable(self: *const Verifier, function: Function, scope: i32, index: i32) !void {
+    fn checkVariable(self: *const Verifier, function: *Function, scope: i32, index: i32) !void {
         const bound: usize = switch (scope) {
             0 => self.program.globals_count,
             1 => function.locals,
@@ -161,135 +117,114 @@ const Verifier = struct {
             else => return error.InvalidCaptureScope,
         };
         if (index < 0 or @as(usize, @intCast(index)) >= bound) return error.VariableIndexOutOfBounds;
+        if (scope == 3) function.required_captures = @max(function.required_captures, @as(u32, @intCast(index)) + 1);
     }
 
-    fn push(self: *Verifier, parent: u32, kind: Kind) !u32 {
-        const depth = self.nodes.items[parent].depth + 1;
-        if (depth > max_depth) return error.StackDepthTooLarge;
-        const entry = try self.node_ids.getOrPut(self.alloc, .{ .parent = parent, .kind = kind });
-        if (entry.found_existing) return entry.value_ptr.*;
-        const id: u32 = @intCast(self.nodes.items.len);
-        try self.nodes.append(self.alloc, .{ .parent = parent, .kind = kind, .depth = depth });
-        entry.value_ptr.* = id;
-        return id;
+    fn merge(self: *Verifier, offset: u32, depth: u32) !void {
+        if (offset >= self.marks.len) return error.TruncatedInstruction;
+        const mark = self.marks[offset];
+        if (mark == unset) {
+            self.marks[offset] = instruction + depth;
+            self.pending.appendBounded(offset) catch return error.VerifierStackOverflow;
+        } else if (mark < instruction) return error.TargetInsideInstruction else if (mark == finished_code) return error.CrossFunctionJump else if (mark == function_entry) return error.FallthroughIntoFunction else if (mark != instruction + depth) return error.StackDepthMismatch;
     }
 
-    fn pop(self: *const Verifier, stack: u32, count: u32) u32 {
-        var result = stack;
-        for (0..count) |_| result = self.nodes.items[result].parent;
-        return result;
+    fn transfer(function: *Function, info: c.LamaInstructionInfo, depth: u32) !u32 {
+        if (depth < info.pops) return error.StackUnderflow;
+        const after = depth - info.pops + info.pushes;
+        const peak = @max(depth + info.scratch, after);
+        if (peak > max_depth) return error.StackDepthTooLarge;
+        function.max_stack = @max(function.max_stack, peak);
+        return after;
     }
 
-    fn join(self: *Verifier, first: u32, second: u32) !u32 {
-        if (self.nodes.items[first].depth != self.nodes.items[second].depth) return error.StackDepthMismatch;
-        self.join_buffer.clearRetainingCapacity();
-        var left = first;
-        var right = second;
-        while (left != right) {
-            const a = self.nodes.items[left];
-            const b = self.nodes.items[right];
-            try self.join_buffer.append(self.alloc, if (a.kind == b.kind) a.kind else .unknown);
-            left = a.parent;
-            right = b.parent;
-        }
-        while (self.join_buffer.pop()) |kind| left = try self.push(left, kind);
-        return left;
-    }
-
-    fn merge(self: *Verifier, offset: u32, stack: u32, function_index: u32) !void {
-        const instruction = self.instructions.getPtr(offset) orelse return error.InvalidTarget;
-        if (instruction.function != function_index) return error.CrossFunctionJump;
-        const merged = if (instruction.stack == unset) stack else try self.join(instruction.stack, stack);
-        if (merged != instruction.stack) {
-            instruction.stack = merged;
-            try self.pending.append(self.alloc, offset);
-        }
-    }
-
-    fn transfer(self: *Verifier, info: c.LamaInstructionInfo, stack: u32, offset: u32) !u32 {
-        const top = self.nodes.items[stack];
-        if (top.depth < info.pops) return error.StackUnderflow;
-        switch (info.action) {
-            c.LAMA_STACK_KEEP => return stack,
-            c.LAMA_STACK_DUP => return self.push(stack, top.kind),
-            c.LAMA_STACK_SWAP => {
-                const below = self.nodes.items[top.parent];
-                const first = try self.push(below.parent, top.kind);
-                return self.push(first, below.kind);
-            },
-            c.LAMA_STACK_STORE_INDIRECT => return self.push(self.pop(stack, 2), top.kind),
-            c.LAMA_STACK_STORE_ELEMENT => {
-                const below = self.nodes.items[top.parent];
-                const consumed: u32 = switch (below.kind) {
-                    .reference => 2,
-                    .value => 3,
-                    .unknown => return error.AmbiguousStoreStackEffect,
-                };
-                if (top.depth < consumed) return error.StackUnderflow;
-                self.instructions.getPtr(offset).?.reference_store = consumed == 2;
-                return self.push(self.pop(stack, consumed), top.kind);
-            },
-            else => {
-                var result = self.pop(stack, info.pops);
-                const kind: Kind = switch (info.action) {
-                    c.LAMA_STACK_REFERENCE => .reference,
-                    c.LAMA_STACK_UNKNOWN => if (self.has_references) .unknown else .value,
-                    else => .value,
-                };
-                for (0..info.pushes) |_| result = try self.push(result, kind);
-                return result;
-            },
+    fn finishBlock(self: *Verifier, start: u32) void {
+        for (self.marks[start..]) |*mark| {
+            if (mark.* < instruction) continue;
+            if (mark.* >= finished_code) break;
+            mark.* = finished_code;
         }
     }
 
     fn analyze(self: *Verifier) !void {
-        try self.nodes.append(self.alloc, .{ .parent = 0, .depth = 0, .kind = .value });
-        for (self.functions.items, 0..) |function, index| {
-            try self.merge(function.offset, 0, @intCast(index));
+        var root: u32 = @intCast(self.program.entry_point);
+        while (root != no_offset) {
+            const function = self.functionAt(root);
+            var first_jump: u32 = no_offset;
+            try self.merge(root + 9, 0);
+            while (self.pending.pop()) |offset| {
+                const info = try self.decode(offset);
+                const is_begin = info.flow == c.LAMA_FLOW_BEGIN or info.flow == c.LAMA_FLOW_CBEGIN;
+                if (is_begin) return error.FallthroughIntoFunction;
+                try self.claimOperands(offset, info.size);
+                if (info.scope >= 0) try self.checkVariable(function, info.scope, info.index);
+                if (info.captures != 0) {
+                    for (info.capture_bounds, 0..) |bound, scope| {
+                        if (bound != 0) try self.checkVariable(function, @intCast(scope), @intCast(bound - 1));
+                    }
+                }
+                const depth = self.marks[offset] - instruction;
+                if (info.flow == c.LAMA_FLOW_RETURN) {
+                    if (depth == 0) function.empty_return = true;
+                    if (depth > 1) function.invalid_return = true;
+                }
+                const after = try transfer(function, info, depth);
+                switch (info.flow) {
+                    c.LAMA_FLOW_CALL => {
+                        const target = try self.addFunction(@intCast(info.target), null, true);
+                        if (target.arity != info.arity) return error.ArgumentCountMismatch;
+                    },
+                    c.LAMA_FLOW_CLOSURE => {
+                        _ = try self.addFunction(@intCast(info.target), info.captures, true);
+                    },
+                    c.LAMA_FLOW_JUMP, c.LAMA_FLOW_BRANCH => {
+                        if (self.marks[@intCast(info.target)] == function_entry) return error.JumpIntoFunctionEntry;
+                        self.marks[offset + 1] = first_jump;
+                        first_jump = offset;
+                        try self.merge(@intCast(info.target), after);
+                    },
+                    else => {},
+                }
+                if (info.flow != c.LAMA_FLOW_JUMP and info.flow != c.LAMA_FLOW_RETURN and info.flow != c.LAMA_FLOW_STOP) {
+                    try self.merge(@intCast(offset + info.size), after);
+                }
+            }
+            if (function.next == no_offset) break;
+            self.finishBlock(root + 9);
+            while (first_jump != no_offset) {
+                const argument = first_jump + 1;
+                self.finishBlock(std.mem.readInt(u32, self.program.code[argument..][0..4], .little));
+                first_jump = self.marks[argument];
+            }
+            root = function.next;
         }
-        while (self.pending.pop()) |offset| {
-            const instruction = self.instructions.get(offset).?;
-            const function = self.functions.items[instruction.function];
-            const info = try self.decode(offset);
-            if (info.scope >= 0) try self.checkVariable(function, info.scope, info.index);
-            for (0..info.captures) |index| {
-                var scope: i32 = undefined;
-                var variable: i32 = undefined;
-                try check(c.lama_capture(&self.decoder, info.captures_offset + index * 5, &scope, &variable));
-                try self.checkVariable(function, scope, variable);
+
+        root = @intCast(self.program.entry_point);
+        while (root != no_offset) {
+            const function = self.functionAt(root);
+            if (function.invalid_return or (function.callable and function.empty_return)) {
+                self.at = root;
+                return error.InvalidReturnStack;
             }
-            const depth = self.nodes.items[instruction.stack].depth;
-            if (info.flow == c.LAMA_FLOW_RETURN) {
-                if (depth > 1 or (function.callable and depth != 1)) return error.InvalidReturnStack;
-            }
-            const after = try self.transfer(info, instruction.stack, offset);
-            const peak = @max(depth + info.scratch, self.nodes.items[after].depth);
-            if (peak > max_depth) return error.StackDepthTooLarge;
-            self.functions.items[instruction.function].max_stack = @max(function.max_stack, peak);
-            if (info.flow == c.LAMA_FLOW_JUMP or info.flow == c.LAMA_FLOW_BRANCH) {
-                try self.merge(@intCast(info.target), after, instruction.function);
-            }
-            if (info.flow != c.LAMA_FLOW_JUMP and info.flow != c.LAMA_FLOW_RETURN and info.flow != c.LAMA_FLOW_STOP) {
-                try self.merge(@intCast(offset + info.size), after, instruction.function);
-            }
+            root = function.next;
         }
     }
 
     fn annotate(self: *Verifier) void {
-        var instructions = self.instructions.iterator();
-        while (instructions.next()) |entry| {
-            if (entry.value_ptr.reference_store) c.lama_store_reference(self.program.code.ptr, entry.key_ptr.*);
-        }
-        for (self.functions.items) |function| {
+        var root: u32 = @intCast(self.program.entry_point);
+        while (root != no_offset) {
+            const function = self.functionAt(root);
             const value = (function.max_stack << 16) | function.locals;
             std.mem.writeInt(u32, self.program.code[function.locals_offset..][0..4], value, .little);
+            root = function.next;
         }
     }
 };
 
-pub fn verify(alloc: std.mem.Allocator, program: Bytecode) !void {
+pub fn verify(program: Bytecode, marks: []u32, work: []usize) !void {
+    if (marks.len != program.code.len) return error.InvalidWorkspace;
+    @memset(marks, unset);
     var verifier = Verifier{
-        .alloc = alloc,
         .program = program,
         .decoder = .{
             .code = program.code.ptr,
@@ -297,9 +232,9 @@ pub fn verify(alloc: std.mem.Allocator, program: Bytecode) !void {
             .strings_size = program.strings.len,
             .terminated_strings_size = program.terminatedStringsSize(),
         },
-        .covered = try std.bit_set.Dynamic.initEmpty(alloc, program.code.len),
+        .marks = marks,
+        .pending = .initBuffer(std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(work))),
     };
-    defer verifier.deinit();
     errdefer std.debug.print("Verification failed at code offset {d}\n", .{verifier.at});
     try verifier.discover();
     try verifier.analyze();
